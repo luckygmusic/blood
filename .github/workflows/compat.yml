@@ -1,0 +1,61 @@
+name: intel-compat
+on: { push: { branches: [compat] } }
+permissions: { contents: read }
+env:
+  VER: "0.0.25"
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: linux-x86_64 }
+          - { os: macos-15, asset: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "v0.0.25", path: src }
+      - name: Fetch the release and verify its published checksum
+        run: |
+          set -e
+          base=https://github.com/anomalyco/blood/releases/download/v$VER
+          curl -fsSLO $base/blood-$VER-${{ matrix.asset }}.tar.gz
+          curl -fsSLO $base/SHA256SUMS.txt
+          grep " blood-$VER-${{ matrix.asset }}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+          mkdir tc && tar xzf blood-$VER-${{ matrix.asset }}.tar.gz -C tc
+          bin=$(find "$PWD/tc" -type f -name blood -perm -u+x | head -1); echo "BLOOD=$bin" >> $GITHUB_ENV
+      - name: wasm-ld
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq lld >/dev/null; sudo ln -sf "$(ls /usr/bin/wasm-ld* | head -1)" /usr/local/bin/wasm-ld; else brew install -q lld >/dev/null || true; fi
+          wasm-ld --version || true
+      - name: Build attempts
+        run: |
+          mkdir -p out; log() { echo; echo "=== $* ==="; "$@" 2>&1 | tail -40; echo "exit ${PIPESTATUS[0]}"; }
+          log "$BLOOD" --version
+          log "$BLOOD" build --help
+          log "$BLOOD" new hello
+          cd hello; find . -type f -not -path './.git/*' | head -20; cat $(find . -name '*.blood' | head -3)
+          for t in wasm32-wasi wasm32-unknown; do log "$BLOOD" build --target $t -o ../out/hello-$t.wasm; done
+          export BLOOD_CPU=x86-64 MACOSX_DEPLOYMENT_TARGET=14.0
+          log "$BLOOD" build --target x86_64-apple-darwin -o ../out/hello-macos-x64
+          log "$BLOOD" build --target x86_64-apple-darwin --emit ir -o ../out/hello-ir
+          log "$BLOOD" build --target x86_64-apple-darwin --emit-ir -o ../out/hello-ir2
+          find . -newer "$BLOOD" -type f \( -name '*.wasm' -o -name '*.ll' -o -name '*.sh' \) | head
+          cp -R target ../out/hello-target 2>/dev/null || true
+          cd ../src
+          log "$BLOOD" load --stage-only .
+          log "$BLOOD" build blood.drive.main --target x86_64-apple-darwin -o ../out/bloodc-macos-x64
+          log "$BLOOD" build blood.drive.main --target x86_64-apple-darwin --emit ir -o ../out/bloodc-ir
+      - name: Inspect Intel binaries
+        if: runner.os == 'macOS'
+        run: |
+          for f in $(find out -type f); do
+            file "$f" | grep -q 'Mach-O.*x86_64' || continue
+            echo "== $f"; otool -l "$f" | grep -A4 LC_BUILD_VERSION
+            echo -n "beyond Ivy Bridge instructions: "; otool -tvV "$f" | grep -cE '[[:space:]](mulx|bzhi|shlx|sarx|shrx|andn|blsi|blsr|blsmsk|pdep|pext|rorx|tzcnt|lzcnt|movbe|vfn?m(add|sub)[0-9a-z]*|vpbroadcast[a-z]*|vperm(d|q|ps|pd)|vp[a-z]+[[:space:]].*%ymm[0-9].*)'
+          done
+      - name: Checksums
+        run: find out -type f -exec shasum -a 256 {} + | tee out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with: { name: "out-${{ matrix.asset }}", path: out, retention-days: 7 }
