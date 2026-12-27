@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "v0.0.25", path: src }
+        with: { repository: anomalyco/blood, ref: "v0.0.25", path: src }
       - name: Fetch the release and verify its published checksum
         run: |
           set -e
